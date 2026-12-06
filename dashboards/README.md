@@ -9,10 +9,10 @@ de 0 a 100. O histórico identifica as séries por nome, UserID, região e ID.
 
 Os cinco filtros são os mesmos do dashboard de CPU: conta, região, ID da
 instância, UserID e host.name. Selecione All para visualizar todos os alvos.
-A janela inicial é de 48 horas para acomodar a coleta diária e o atraso de
-publicação; para acompanhar vários dias, selecione 7 dias. A atualização visual
-é horária e não dispara consultas na AWS. Pontos e intervalos vazios são esperados
-com a coleta diária. Os valores não representam mínimos ou médias de 24 horas.
+A janela inicial de 48 horas mostra o histórico recente. Para acompanhar vários
+dias, selecione 7 dias. A atualização visual é horária e independente das
+consultas na AWS. O histórico exibe as amostras de EBS, coletadas a cada
+30 minutos por padrão.
 
 O coletor atualizado precisa ter enviado pelo menos uma amostra de EBS.
 Instâncias sem suporte ou sem dados não terão um valor artificial de zero.
@@ -21,6 +21,19 @@ O arquivo foi validado localmente quanto à sintaxe, filtros e referências;
 a importação e execução devem ser confirmadas no SigNoz.
 
 ## Créditos de CPU
+
+O filtro **Modo de créditos de CPU** permite selecionar `standard`, `unlimited`
+ou **All** e se aplica aos três painéis. O atributo
+`aws.ec2.cpu_credit_mode` também aparece como coluna na tabela e na legenda do
+histórico por instância. O menor saldo regional continua agregado por conta e
+região, respeitando o modo selecionado no filtro.
+
+Atualize o coletor e a permissão IAM `ec2:DescribeInstanceCreditSpecifications`,
+aguarde uma nova descoberta e coleta e importe novamente
+`ec2-cpu-credits.json` no SigNoz. Amostras antigas não recebem o modo
+retroativamente. Uma mudança de modo pode gerar duas linhas para a mesma
+instância se ambos os modos estiverem presentes no período selecionado;
+reduza o período para consultar o estado mais recente.
 
 O filtro **Nome da instancia (host.name)** permite selecionar um ou mais nomes
 da tag EC2 `Name`, ou **All**. Ele se aplica aos três painéis e usa o atributo
@@ -36,7 +49,7 @@ na próxima descoberta de instâncias.
 
 Importe `ec2-cpu-credits.json` em **Dashboards → New dashboard → Import JSON → Upload JSON file** no SigNoz. O arquivo usa o formato atual V2 (`schemaVersion: v6`).
 
-Selecione **All** nos filtros de conta, região, ID da instância, UserID e nome da instância para exibir todos os alvos. A janela inicial é de 3 horas; para acompanhar a evolução, use 24 horas ou mais após manter o coletor em execução.
+Selecione **All** nos filtros de conta, região, ID da instância, UserID, nome da instância e modo de créditos para exibir todos os alvos. A janela inicial é de 3 horas; para acompanhar a evolução, use 24 horas ou mais após manter o coletor em execução.
 
 O dashboard contém:
 
@@ -44,7 +57,7 @@ O dashboard contém:
 - Histórico por instância, com pontos visíveis para facilitar o teste com uma única coleta.
 - Histórico do menor saldo observado por conta/região em cada intervalo de 5 minutos.
 
-Todos os painéis consultam `aws.ec2.cpu_credit_balance`, em créditos, e aceitam os cinco filtros. O limite por consulta é de 1.000 séries; filtre os alvos se ultrapassar esse volume. O nome da instância é opcional no coletor e pode aparecer vazio.
+Todos os painéis consultam `aws.ec2.cpu_credit_balance`, em créditos, e aceitam os seis filtros. O limite por consulta é de 1.000 séries; filtre os alvos se ultrapassar esse volume. O nome da instância é opcional no coletor e pode aparecer vazio.
 
 A coleta é horária. Atualizar o dashboard a cada 5 minutos não dispara uma coleta AWS. A tabela mostra a última amostra no período selecionado, que pode estar antiga; ausência de dados não significa zero. Não há limite de alerta pré-definido.
 
