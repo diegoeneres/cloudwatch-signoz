@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 from datetime import datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -87,3 +88,109 @@ def test_daily_restart_resumes_after_stop_and_reports_client(tmp_path, monkeypat
     client.collect.return_value = []
     EbsRestart(path, [client], sink).run(Cycles(1))
     assert "candidates=0 samples=0 eligible=0 queued=0" in caplog.text
+
+
+def test_emergency_restart_any_hour_requires_fresh_low_sample(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 23, 14, 0, tzinfo=BRT)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("cloudwatch_signoz.restart.datetime", Clock)
+    client = Mock(target=SimpleNamespace(account="123", region="sa-east-1"))
+    instance = Instance("i-critical", "t3.micro")
+    client.discover_restart_candidates.return_value = [instance]
+    restart = EbsRestart(tmp_path / "restart.db", [client], Mock())
+    with sqlite3.connect(restart.path) as db:
+        db.row_factory = sqlite3.Row
+        restart.initialize(db)
+        # A daily restart already completed this morning.
+        db.execute("""
+            INSERT INTO restart (day, account, region, instance_id, phase, finished_at)
+            VALUES (?, ?, ?, ?, 'success', ?)
+        """, (now.date().isoformat(), "123", "sa-east-1", instance.instance_id,
+              (now - timedelta(hours=7)).isoformat()))
+        db.commit()
+
+        for balance in (50, 2):
+            client.collect.return_value = [Sample("123", "sa-east-1", instance, balance,
+                                                 now, "EBSIOBalance%")]
+            restart.select(db, client, now, daily=False)
+        assert db.execute("SELECT count(*) FROM restart").fetchone()[0] == 1
+
+        client.collect.return_value = [Sample("123", "sa-east-1", instance, 1.9,
+                                             now, "EBSIOBalance%")]
+        restart.select(db, client, now, daily=False)
+        restart.select(db, client, now, daily=False)
+        row = db.execute("SELECT rowid, * FROM restart WHERE reason='emergency'").fetchone()
+        assert row["deadline"] == (now + timedelta(minutes=5)).isoformat()
+        client.restart_instance_status.return_value = ("running", "t3.micro", "ebs")
+        restart.step(db, row["rowid"], client)
+        restart.step(db, row["rowid"], client)
+        client.ec2.stop_instances.assert_called_once_with(InstanceIds=["i-critical"])
+        client.restart_instance_status.return_value = ("stopped", "t3.micro", "ebs")
+        restart.step(db, row["rowid"], client)
+        restart.step(db, row["rowid"], client)
+        client.ec2.start_instances.assert_called_once_with(InstanceIds=["i-critical"])
+        now += timedelta(minutes=1)
+        client.restart_instance_status.return_value = ("running", "t3.micro", "ebs")
+        restart.step(db, row["rowid"], client)
+
+        restart.select(db, client, now, daily=False)
+        assert db.execute("SELECT count(*) FROM restart").fetchone()[0] == 2
+        now += timedelta(minutes=5)
+        client.collect.return_value = [Sample("123", "sa-east-1", instance, 0,
+                                             now, "EBSIOBalance%")]
+        restart.select(db, client, now, daily=False)
+        assert db.execute("SELECT count(*) FROM restart").fetchone()[0] == 3
+
+
+def test_restart_state_migration_preserves_pending_operations(tmp_path):
+    restart = EbsRestart(tmp_path / "restart.db", [], Mock())
+    with sqlite3.connect(restart.path) as db:
+        db.execute("""
+            CREATE TABLE restart (
+                day TEXT, account TEXT, region TEXT, instance_id TEXT,
+                instance_type TEXT, name TEXT, user_id TEXT,
+                phase TEXT, deadline TEXT, finished_at TEXT, sent INTEGER DEFAULT 0,
+                PRIMARY KEY (day, account, region, instance_id)
+            )
+        """)
+        db.execute("""
+            INSERT INTO restart (day, account, region, instance_id, phase)
+            VALUES ('2026-12-23', '123', 'sa-east-1', 'i-pending', 'start')
+        """)
+        db.commit()
+        restart.initialize(db)
+        restart.initialize(db)
+        assert db.execute("SELECT instance_id, phase, reason, sent FROM restart").fetchall() == [
+            ("i-pending", "start", "daily", 0)
+        ]
+
+
+def test_emergency_schedule_keeps_daily_window(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 23, 6, 8, tzinfo=BRT)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    class SimulatedStop(Event):
+        def wait(self, timeout=None):
+            nonlocal now
+            now += timedelta(seconds=timeout)
+            if now >= datetime(2026, 12, 23, 6, 16, tzinfo=BRT):
+                self.set()
+
+    monkeypatch.setattr("cloudwatch_signoz.restart.datetime", Clock)
+    client = Mock(target=SimpleNamespace(account="123", region="sa-east-1"))
+    restart = EbsRestart(tmp_path / "restart.db", [client], Mock())
+    restart.select = Mock()
+    restart.run(SimulatedStop())
+    assert [(call.args[2].strftime("%H:%M"), call.kwargs["daily"])
+            for call in restart.select.call_args_list] == [
+        ("06:08", False), ("06:10", True), ("06:15", False)
+    ]
