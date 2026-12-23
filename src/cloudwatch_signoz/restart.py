@@ -13,6 +13,7 @@ from .aws import EBS_RESTART_TYPES, Instance, Sample
 LOG = logging.getLogger(__name__)
 BRT = timezone(timedelta(hours=-3), "BRT")
 MAX_SAMPLE_AGE = timedelta(minutes=15)
+EMERGENCY_INTERVAL = timedelta(minutes=5)
 
 
 class EbsRestart:
@@ -21,39 +22,66 @@ class EbsRestart:
         self.clients = {(client.target.account, client.target.region): client for client in clients}
         self.signoz = signoz
 
+    @staticmethod
+    def initialize(db) -> None:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            columns = db.execute("PRAGMA table_info(restart)").fetchall()
+            legacy = bool(columns) and "reason" not in {column[1] for column in columns}
+            if legacy:
+                db.execute("ALTER TABLE restart RENAME TO restart_legacy")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS restart (
+                    day TEXT, account TEXT, region TEXT, instance_id TEXT,
+                    instance_type TEXT, name TEXT, user_id TEXT,
+                    phase TEXT, deadline TEXT, finished_at TEXT, sent INTEGER DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT 'daily'
+                )
+            """)
+            if legacy:
+                db.execute("""
+                    INSERT INTO restart
+                    (day, account, region, instance_id, instance_type, name, user_id,
+                     phase, deadline, finished_at, sent)
+                    SELECT day, account, region, instance_id, instance_type, name, user_id,
+                           phase, deadline, finished_at, sent FROM restart_legacy
+                """)
+                db.execute("DROP TABLE restart_legacy")
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS restart_instance
+                ON restart (account, region, instance_id, day)
+            """)
+
     def run(self, stop: Event) -> None:
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory = sqlite3.Row
-            with db:
-                db.execute("""
-                    CREATE TABLE IF NOT EXISTS restart (
-                        day TEXT, account TEXT, region TEXT, instance_id TEXT,
-                        instance_type TEXT, name TEXT, user_id TEXT,
-                        phase TEXT, deadline TEXT, finished_at TEXT, sent INTEGER DEFAULT 0,
-                        PRIMARY KEY (day, account, region, instance_id)
-                    )
-                """)
+            self.initialize(db)
             scanned = None
+            next_emergency = datetime.min.replace(tzinfo=BRT)
             while not stop.is_set():
                 now = datetime.now(BRT)
                 day = now.date().isoformat()
-                if (now.hour, now.minute) == (6, 10) and scanned != day:
-                    scanned = day
+                daily = (now.hour, now.minute) == (6, 10) and scanned != day
+                if daily or now >= next_emergency:
+                    if daily:
+                        scanned = day
+                    next_emergency = now + EMERGENCY_INTERVAL
                     for client in self.clients.values():
                         if stop.is_set():
                             break
                         try:
-                            self.select(db, client, now)
+                            self.select(db, client, now, daily=daily)
                         except Exception:
                             LOG.exception("ebs_restart_selection_failed account=%s region=%s",
                                           client.target.account, client.target.region)
                 self.advance(db, stop)
                 stop.wait(10)
 
-    def select(self, db, client, now: datetime) -> None:
+    def select(self, db, client, now: datetime, *, daily: bool = True) -> None:
         candidates = client.discover_restart_candidates()
         samples = client.collect(candidates, int(MAX_SAMPLE_AGE.total_seconds()), ("EBSIOBalance%",))
-        deadline = now.replace(hour=6, minute=15, second=0, microsecond=0).isoformat()
+        deadline = (now.replace(hour=6, minute=15, second=0, microsecond=0)
+                    if daily else now + EMERGENCY_INTERVAL).isoformat()
         eligible = queued = 0
         with db:
             for sample in samples:
@@ -62,24 +90,33 @@ class EbsRestart:
                 if (sample.metric != "EBSIOBalance%" or instance.instance_type not in EBS_RESTART_TYPES
                         or not timedelta(0) <= age <= MAX_SAMPLE_AGE or not 0 <= sample.value <= 50):
                     continue
+                emergency = sample.value < 2
+                if not daily and not emergency:
+                    continue
+                reason = "emergency" if emergency else "daily"
                 eligible += 1
                 inserted = db.execute("""
-                    INSERT OR IGNORE INTO restart
-                    (day, account, region, instance_id, instance_type, name, user_id, phase, deadline)
-                    SELECT ?, ?, ?, ?, ?, ?, ?, 'ready', ?
+                    INSERT INTO restart
+                    (day, account, region, instance_id, instance_type, name, user_id, phase, deadline, reason)
+                    SELECT ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?
                     WHERE NOT EXISTS (
                         SELECT 1 FROM restart WHERE account=? AND region=? AND instance_id=?
-                        AND finished_at IS NULL
+                        AND (
+                            finished_at IS NULL
+                            OR (? = 'daily' AND day = ?)
+                            OR julianday(finished_at) >= julianday(?)
+                        )
                     )
                 """, (now.date().isoformat(), sample.account, sample.region, instance.instance_id,
-                      instance.instance_type, instance.name, instance.user_id, deadline,
-                      sample.account, sample.region, instance.instance_id))
+                      instance.instance_type, instance.name, instance.user_id, deadline, reason,
+                      sample.account, sample.region, instance.instance_id,
+                      reason, now.date().isoformat(), sample.timestamp.isoformat()))
                 queued += inserted.rowcount
         LOG.info(
             "ebs_restart_selection_completed day=%s account=%s region=%s candidates=%d "
-            "samples=%d eligible=%d queued=%d",
+            "samples=%d eligible=%d queued=%d mode=%s",
             now.date().isoformat(), client.target.account, client.target.region,
-            len(candidates), len(samples), eligible, queued,
+            len(candidates), len(samples), eligible, queued, "daily" if daily else "emergency",
         )
 
     def advance(self, db, stop: Event) -> None:

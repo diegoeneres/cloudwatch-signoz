@@ -105,6 +105,18 @@ recente de `EBSIOBalance%` de 50% ou menos, obtida nos últimos
 15 minutos. Novos comandos de stop só podem sair até 06:15 BRT. Se o coletor
 estiver desligado no minuto agendado, a seleção daquele dia é pulada.
 
+Além da checagem diária, a rotina consulta o saldo EBS a cada 5 minutos,
+inclusive na inicialização, para executar stop/start em qualquer horário
+quando a amostra recente indicar menos de 2%. Uma instância pode receber
+uma operação de emergência mesmo se já tiver reiniciado naquele dia.
+Para evitar repetir a operação com o mesmo dado, o coletor exige uma nova
+amostra posterior à conclusão da operação anterior e aguarda qualquer
+operação pendente. A checagem diária evita uma segunda operação ordinária
+no mesmo dia. O limite de 2% é estrito.
+
+O log `ebs_restart_selection_completed` inclui `mode=daily` ou
+`mode=emergency`, indicando a checagem que foi realizada.
+
 Aplique o bloco `AllowStopStartMicroInstances` de `iam-policy.json` à
 identidade que o coletor usa em cada conta. Para alvos com `role_arn`, aplique
 esse bloco à role assumida. A condição IAM restringe os dois tipos de
